@@ -29,42 +29,52 @@ export function EmployeeDashboard({ hideHeader }: EmployeeDashboardProps) {
   const [movementCount, setMovementCount] = useState(0);
   const { toast } = useToast();
   const inputRef = useRef<HTMLInputElement>(null);
+  const lookupSeq = useRef(0);
 
   // Auto-focus input on mount and after actions
   useEffect(() => {
     inputRef.current?.focus();
   }, []);
 
-  const handleSearch = async (val: string) => {
-    setQuery(val);
-    if (val.length < 3) {
-      if (!val) setSelectedProduct(null);
-      return;
-    }
-
+  const lookup = async (val: string) => {
+    const seq = ++lookupSeq.current;
     setLoading(true);
     try {
       // First try exact barcode match
-      let product = await db.products.getByBarcode(val);
-      
+      let product: Product | undefined = await db.products.getByBarcode(val);
+
       // If no barcode match, try fuzzy search
       if (!product) {
-        const results = await db.products.search(val);
-        if (results.length === 1) {
-          product = results[0];
-        }
+        const results: Product[] = await db.products.search(val);
+        if (results.length === 1) product = results[0];
       }
 
+      if (seq !== lookupSeq.current) return; // superseded by newer input
       if (product) {
         setSelectedProduct(product);
-        setQuery(''); // clear query so scanner is ready for next item if we didn't want selection, 
-        // but here we want to show the selection.
+        setQuery(''); // ready for the next scan
       }
     } catch (err) {
       console.error(err);
     } finally {
-      setLoading(false);
+      if (seq === lookupSeq.current) setLoading(false);
     }
+  };
+
+  // Scanners type one character at a time. Wait for the input to settle, otherwise a
+  // partial barcode can match (and clear the box) before the rest has arrived.
+  useEffect(() => {
+    const val = query.trim();
+    if (val.length < 3) return;
+    const timer = setTimeout(() => lookup(val), 250);
+    return () => clearTimeout(timer);
+  }, [query]);
+
+  const handleSearch = (val: string) => {
+    lookupSeq.current++; // ignore any lookup still running for the old text
+    setLoading(false);
+    setQuery(val);
+    if (!val) setSelectedProduct(null);
   };
 
   const handleAdjustStock = async (delta: number) => {
@@ -85,9 +95,11 @@ export function EmployeeDashboard({ hideHeader }: EmployeeDashboardProps) {
         setSelectedProduct({ ...selectedProduct, quantity: newQty });
         setMovementCount(prev => prev + 1);
         inputRef.current?.focus();
+      } else {
+        toast(res.error || 'Failed to update stock', 'error');
       }
     } catch (err) {
-      toast({ title: 'Error', description: 'Failed to update stock', variant: 'danger' });
+      toast('Failed to update stock', 'error');
     }
   };
 

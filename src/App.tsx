@@ -29,7 +29,8 @@ import {
   ShieldCheck,
   Zap,
   Wallet,
-  Settings
+  Settings,
+  ShoppingCart
 } from 'lucide-react';
 import { ToastProvider, useToast } from '@/components/ui/Toast';
 import { Modal } from '@/components/ui/Modal';
@@ -56,7 +57,7 @@ import { cn } from '@/utils/cn';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
-type Tab = 'dashboard' | 'products' | 'lowstock' | 'activity' | 'servicedesk' | 'expenses' | 'settings' | 'reports';
+type Tab = 'dashboard' | 'products' | 'lowstock' | 'activity' | 'servicedesk' | 'expenses' | 'settings' | 'reports' | 'pos';
 type Role = 'admin' | 'cashier';
 
 // ─── Sidebar nav items ────────────────────────────────────────────────────────
@@ -65,6 +66,7 @@ const NAV_ITEMS: { id: Tab; label: string; icon: any }[] = [
   { id: 'dashboard',   label: 'Dashboard',    icon: LayoutDashboard },
   { id: 'reports',     label: 'Reports',      icon: TrendingUp },
   { id: 'products',    label: 'Catalog',      icon: Package },
+  { id: 'pos',         label: 'Point of Sale', icon: ShoppingCart },
   { id: 'servicedesk', label: 'Service Desk', icon: Zap },
   { id: 'lowstock',    label: 'Low Stock',    icon: AlertTriangle },
   { id: 'expenses',    label: 'Expenses',     icon: Wallet },
@@ -135,7 +137,9 @@ function AppInner() {
     }
   }, [toast]);
 
-  useEffect(() => { loadAll(); }, [loadAll]);
+  // Reload on tab change: sales and stock movements happen inside child screens,
+  // and editing a product from stale data would overwrite its real quantity.
+  useEffect(() => { loadAll(); }, [loadAll, tab, currentUser]);
 
   // ── Apply search + filters ───────────────────────────────────────────────────
   useEffect(() => {
@@ -467,12 +471,14 @@ function AppInner() {
                     <History size={18} className="text-indigo-400" />
                     System Log
                   </h2>
-                  <button
-                    onClick={() => setTab('activity')}
-                    className="text-xs font-semibold text-indigo-400 hover:text-indigo-300 transition-colors uppercase tracking-wider"
-                  >
-                    History →
-                  </button>
+                  {role === 'admin' && (
+                    <button
+                      onClick={() => setTab('activity')}
+                      className="text-xs font-semibold text-indigo-400 hover:text-indigo-300 transition-colors uppercase tracking-wider"
+                    >
+                      History →
+                    </button>
+                  )}
                 </div>
                 <ActivityLog entries={logEntries.slice(0, 8)} />
               </div>
@@ -622,10 +628,16 @@ function AppInner() {
           </div>
         )}
 
+        {/* ── POINT OF SALE ────────────────────────────────────────────────────── */}
+        {tab === 'pos' && <POS cashier={currentUser.full_name || currentUser.username} />}
+
         {/* ── SERVICE DESK ─────────────────────────────────────────────────────── */}
         {tab === 'servicedesk' && (
           <div className="space-y-12">
-            <ServiceHub onGoToCatalog={() => setTab('products')} />
+            <ServiceHub
+              onGoToPOS={() => setTab('pos')}
+              cashier={currentUser.full_name || currentUser.username}
+            />
             <div className="border-t border-white/5 pt-12">
               <EmployeeDashboard hideHeader={true} />
             </div>

@@ -13,12 +13,14 @@ import {
 } from 'lucide-react';
 import { cn } from '@/utils/cn';
 import { printReceipt } from '@/utils/printing';
+import { useToast } from '@/components/ui/Toast';
 
 interface CyberJobsQueueProps {
   onStatusChange?: () => void;
 }
 
 export function CyberJobsQueue({ onStatusChange }: CyberJobsQueueProps) {
+  const { toast } = useToast();
   const [jobs, setJobs] = useState<CyberJob[]>([]);
   const [dailyRevenue, setDailyRevenue] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -47,7 +49,8 @@ export function CyberJobsQueue({ onStatusChange }: CyberJobsQueueProps) {
   const handleUpdateStatus = async (id: number, status: 'done' | 'cancelled') => {
     try {
       const job = jobs.find(j => j.id === id);
-      await db.cyberJobs.updateStatus(id, status);
+      const res = await db.cyberJobs.updateStatus(id, status);
+      if (!res.success) throw new Error(res.error);
       
       if (status === 'done' && job) {
         const settings = await db.settings.getAll();
@@ -67,6 +70,7 @@ export function CyberJobsQueue({ onStatusChange }: CyberJobsQueueProps) {
       if (onStatusChange) onStatusChange();
     } catch (err) {
       console.error('Failed to update job status:', err);
+      toast('Failed to update job', 'error');
     }
   };
 

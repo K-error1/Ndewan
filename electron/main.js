@@ -15,7 +15,6 @@
 
 const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
 const path = require('path');
-const fs   = require('fs');
 
 // ─── 1. Resolve better-sqlite3 ───────────────────────────────────────────────
 // In production the native module lives next to the unpacked resources.
@@ -96,6 +95,12 @@ function initDatabase() {
         }
       }
     }
+
+    // Blank codes must be NULL: the UNIQUE indexes allow many NULLs but only one ''.
+    db.exec(`
+      UPDATE products SET sku     = NULL WHERE sku     = '';
+      UPDATE products SET barcode = NULL WHERE barcode = '';
+    `);
     console.log('[DB] All professional metrics synchronized.');
   } catch (err) {
     console.error('[DB] Migration failed:', err.message);
@@ -198,10 +203,13 @@ function initDatabase() {
     const pinCol = tableInfo.find(c => c.name === 'pin');
     const passCol = tableInfo.find(c => c.name === 'password');
 
+    if (!passCol) {
+      db.exec(`ALTER TABLE users ADD COLUMN password TEXT DEFAULT 'admin'`);
+    }
     if (pinCol && pinCol.notnull === 1) {
-      // Recreate table without NOT NULL on pin
-      db.exec(`
-        BEGIN TRANSACTION;
+      // Recreate table without NOT NULL on pin. db.transaction() rolls back on
+      // failure, so an error can never leave a transaction open for the session.
+      db.transaction(() => db.exec(`
         ALTER TABLE users RENAME TO _users_old;
         CREATE TABLE users (
           id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -215,10 +223,7 @@ function initDatabase() {
         INSERT INTO users (id, username, full_name, role, pin, password, created_at)
           SELECT id, username, full_name, role, COALESCE(pin,''), COALESCE(password,'admin'), created_at FROM _users_old;
         DROP TABLE _users_old;
-        COMMIT;
-      `);
-    } else if (!passCol) {
-      db.exec(`ALTER TABLE users ADD COLUMN password TEXT DEFAULT 'admin'`);
+      `))();
     }
   } catch (err) {
     console.error('[DB] Users migration error:', err.message);
@@ -266,6 +271,8 @@ function initDatabase() {
       INSERT OR IGNORE INTO products (id, name, category, price, buying_price, quantity, description, sku, barcode, location)
       VALUES (0, 'Service Item', 'Service', 0, 0, 0, 'Internal placeholder for services', 'SERVICE-0', 'SERVICE-0', 'Digital')
     `).run();
+    // Services have no stock; undo deductions made by earlier versions.
+    db.prepare('UPDATE products SET quantity = 0 WHERE id = 0 AND quantity <> 0').run();
 
     const insertSetting = db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)');
     for (const s of defaultSettings) insertSetting.run(s.key, s.value);
@@ -297,14 +304,14 @@ let stmts = {};
 function prepareStatements() {
   stmts = {
     getAllProducts: db.prepare(`
-      SELECT * FROM products ORDER BY name ASC
+      SELECT * FROM products WHERE id <> 0 ORDER BY name ASC
     `),
     searchProducts: db.prepare(`
       SELECT * FROM products
-      WHERE (name LIKE ? OR sku LIKE ? OR category LIKE ? OR barcode LIKE ? OR location LIKE ?)
+      WHERE id <> 0 AND (name LIKE ? OR sku LIKE ? OR category LIKE ? OR barcode LIKE ? OR location LIKE ?)
       ORDER BY name ASC
     `),
-    getProductByBarcode: db.prepare(`SELECT * FROM products WHERE barcode = ?`),
+    getProductByBarcode: db.prepare(`SELECT * FROM products WHERE id <> 0 AND barcode = ?`),
     getProductById: db.prepare(`SELECT * FROM products WHERE id = ?`),
     insertProduct: db.prepare(`
       INSERT INTO products (name, category, price, buying_price, quantity, low_stock_threshold, max_stock_threshold, description, sku, barcode, location)
@@ -318,7 +325,11 @@ function prepareStatements() {
           description=@description, sku=@sku, barcode=@barcode, location=@location
       WHERE id=@id
     `),
-    deleteProduct: db.prepare(`DELETE FROM products WHERE id = ?`),
+    deductStock: db.prepare(`
+      UPDATE products SET quantity = quantity - @quantity WHERE id = @id AND quantity >= @quantity
+    `),
+    deleteProduct: db.prepare(`DELETE FROM products WHERE id = ? AND id <> 0`),
+    countSalesOfProduct: db.prepare(`SELECT COUNT(*) AS n FROM sale_items WHERE product_id = ?`),
     getPriceHistory: db.prepare(`
       SELECT ph.*, p.name as product_name
       FROM price_history ph
@@ -332,7 +343,7 @@ function prepareStatements() {
       VALUES (@product_id, @old_price, @new_price, @note)
     `),
     getLowStock: db.prepare(`
-      SELECT * FROM products WHERE quantity <= low_stock_threshold ORDER BY quantity ASC
+      SELECT * FROM products WHERE id <> 0 AND quantity <= low_stock_threshold ORDER BY quantity ASC
     `),
     getStats: db.prepare(`
       SELECT
@@ -343,6 +354,7 @@ function prepareStatements() {
         COUNT(CASE WHEN quantity <= low_stock_threshold THEN 1 END) AS low_stock_count,
         COUNT(CASE WHEN quantity >= max_stock_threshold THEN 1 END) AS overstock_count
       FROM products
+      WHERE id <> 0
     `),
     // ── Sales Statements ──
     insertSale: db.prepare(`
@@ -378,26 +390,43 @@ function prepareStatements() {
     getDailyCyberRevenue: db.prepare(`
       SELECT SUM(amount) as total FROM cyber_jobs 
       WHERE status = 'done' 
-      AND date(created_at) = date('now')
+      AND date(COALESCE(completed_at, created_at), 'localtime') = date('now', 'localtime')
     `),
     // ── User Statements ──
     getAllUsers: db.prepare(`SELECT id, username, full_name, role, created_at FROM users`),
-    getUserByCredentials: db.prepare(`SELECT * FROM users WHERE username = ? AND password = ?`),
+    getUserByCredentials: db.prepare(`SELECT * FROM users WHERE username = ? COLLATE NOCASE AND password = ?`),
     insertUser: db.prepare(`INSERT INTO users (username, full_name, role, password) VALUES (@username, @full_name, @role, @password)`),
+    getUserByUsername: db.prepare(`SELECT id FROM users WHERE username = ? COLLATE NOCASE`),
     deleteUser: db.prepare(`DELETE FROM users WHERE id = ?`),
     // ── Settings Statements ──
     getSettings: db.prepare(`SELECT * FROM settings`),
     updateSetting: db.prepare(`INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))`),
     getCategories: db.prepare(`
-      SELECT DISTINCT category FROM products ORDER BY category ASC
+      SELECT DISTINCT category FROM products WHERE id <> 0 ORDER BY category ASC
     `),
     insertLog: db.prepare(`
       INSERT INTO activity_log (action, details) VALUES (?, ?)
     `),
     getRecentLog: db.prepare(`
-      SELECT * FROM activity_log ORDER BY created_at DESC LIMIT 20
+      SELECT * FROM activity_log ORDER BY created_at DESC, id DESC LIMIT 20
     `),
   };
+}
+
+// Blank SKU/barcode is stored as NULL so the UNIQUE indexes ignore it.
+function normalizeProduct(data) {
+  return {
+    ...data,
+    sku:     (data.sku     ?? '').trim() || null,
+    barcode: (data.barcode ?? '').trim() || null,
+  };
+}
+
+// Turn raw SQLite constraint errors into something a shop user can act on.
+function friendlyError(err) {
+  if (/UNIQUE constraint failed: products\.sku/.test(err.message))     return 'Another product already uses this SKU';
+  if (/UNIQUE constraint failed: products\.barcode/.test(err.message)) return 'Another product already uses this barcode';
+  return err.message;
 }
 
 // ─── 5. IPC handlers ─────────────────────────────────────────────────────────
@@ -423,40 +452,47 @@ function registerIpcHandlers() {
 
   ipcMain.handle('products:create', (_e, data) => {
     try {
-      const info = stmts.insertProduct.run(data);
+      const info = stmts.insertProduct.run(normalizeProduct(data));
       stmts.insertLog.run('CREATE', `Added product: ${data.name}`);
       return { success: true, id: info.lastInsertRowid };
     } catch (err) {
-      return { success: false, error: err.message };
+      return { success: false, error: friendlyError(err) };
     }
   });
 
   ipcMain.handle('products:update', (_e, data) => {
     try {
       console.log('[DB] Attempting update for product:', data.id, data.name);
-      // Record price history if price changed
       const existing = stmts.getProductById.get(data.id);
-      if (existing && existing.price !== data.price) {
-        stmts.insertPriceHistory.run({
-          product_id: data.id,
-          old_price:  existing.price,
-          new_price:  data.price,
-          note:       'Manual update',
-        });
-      }
-      stmts.updateProduct.run(data);
+      if (!existing || data.id === 0) return { success: false, error: 'Product not found' };
+      // One transaction, so a rejected update can't leave a false price-history row
+      db.transaction(() => {
+        stmts.updateProduct.run(normalizeProduct(data));
+        if (existing.price !== data.price) {
+          stmts.insertPriceHistory.run({
+            product_id: data.id,
+            old_price:  existing.price,
+            new_price:  data.price,
+            note:       'Manual update',
+          });
+        }
+      })();
       console.log('[DB] Update successful:', data.name);
       stmts.insertLog.run('UPDATE', `Updated product: ${data.name}`);
       return { success: true };
     } catch (err) {
       console.error('[DB] Update FAILED:', err.message);
-      return { success: false, error: err.message };
+      return { success: false, error: friendlyError(err) };
     }
   });
 
   ipcMain.handle('products:delete', (_e, id) => {
     try {
       const product = stmts.getProductById.get(id);
+      // Sales history references the product, so deleting it would corrupt reports
+      if (stmts.countSalesOfProduct.get(id).n > 0) {
+        return { success: false, error: 'This product has recorded sales, so it cannot be deleted. Set its quantity to 0 instead.' };
+      }
       stmts.deleteProduct.run(id);
       stmts.insertLog.run('DELETE', `Deleted product: ${product?.name ?? id}`);
       return { success: true };
@@ -497,7 +533,12 @@ function registerIpcHandlers() {
     });
     if (canceled || !filePath) return { success: false, reason: 'cancelled' };
     try {
-      fs.copyFileSync(DB_PATH, filePath);
+      if (path.resolve(filePath).toLowerCase() === path.resolve(DB_PATH).toLowerCase()) {
+        return { success: false, error: 'Choose a different location: that is the live database file' };
+      }
+      // Not fs.copyFile: in WAL mode recent data lives in inventory.db-wal, which a
+      // plain file copy misses. The SQLite backup API writes a complete snapshot.
+      await db.backup(filePath);
       stmts.insertLog.run('BACKUP', `Exported to: ${filePath}`);
       return { success: true, path: filePath };
     } catch (err) {
@@ -518,19 +559,27 @@ function registerIpcHandlers() {
   // ── Sales ───────────────────────────────────────────────────────────────────
   ipcMain.handle('sales:create', (_e, { sale, items }) => {
     const transaction = db.transaction(() => {
-      const info = stmts.insertSale.run(sale);
+      // better-sqlite3 throws if a named parameter is absent, so default the optional ones
+      const info = stmts.insertSale.run({
+        customer_name: null,
+        notes:         null,
+        mpesa_code:    null,
+        ...sale,
+      });
       const saleId = info.lastInsertRowid;
       
       for (const item of items) {
         stmts.insertSaleItem.run({ ...item, sale_id: saleId });
         
-        // Deduct inventory
-        const product = stmts.getProductById.get(item.product_id);
-        if (product) {
-          stmts.updateProduct.run({
-            ...product,
-            quantity: product.quantity - item.quantity
-          });
+        // Deduct inventory (product 0 is the services placeholder and has no stock)
+        if (item.product_id !== 0) {
+          const { changes } = stmts.deductStock.run({ id: item.product_id, quantity: item.quantity });
+          if (changes === 0) {
+            const product = stmts.getProductById.get(item.product_id);
+            throw new Error(product
+              ? `Not enough stock for ${product.name}: ${product.quantity} left`
+              : 'Product no longer exists');
+          }
         }
       }
       return saleId;
@@ -608,7 +657,10 @@ function registerIpcHandlers() {
 
   ipcMain.handle('users:create', (_e, data) => {
     try {
-      stmts.insertUser.run(data);
+      // The login screen lowercases usernames, so store them the same way
+      const username = data.username.trim().toLowerCase();
+      if (stmts.getUserByUsername.get(username)) return { success: false, error: 'That username is already taken' };
+      stmts.insertUser.run({ ...data, username });
       return { success: true };
     } catch (err) {
       console.error('[DB] User creation failed:', err.message);
@@ -641,27 +693,37 @@ function registerIpcHandlers() {
   });
 
   // ── Reports ─────────────────────────────────────────────────────────────────
+  // Timestamps are stored in UTC; days and months are the shop's local ones.
+  // Completed queue jobs are income too, but live in cyber_jobs rather than sales.
+  const INCOME_SQL = `
+    SELECT created_at as at, total_amount as amount FROM sales
+    UNION ALL
+    SELECT COALESCE(completed_at, created_at), amount FROM cyber_jobs WHERE status = 'done'
+  `;
+  const thisMonth = (col) => `strftime('%Y-%m', ${col}, 'localtime') = strftime('%Y-%m', 'now', 'localtime')`;
+
   ipcMain.handle('reports:revenueTrend', () => {
     return db.prepare(`
-      SELECT 
-        date(created_at) as date,
-        SUM(total_amount) as amount
-      FROM sales
-      WHERE created_at >= date('now', '-30 days')
-      GROUP BY date(created_at)
+      SELECT date(at, 'localtime') as date, SUM(amount) as amount
+      FROM (${INCOME_SQL})
+      WHERE date(at, 'localtime') > date('now', 'localtime', '-30 days')
+      GROUP BY date(at, 'localtime')
       ORDER BY date ASC
     `).all();
   });
 
   ipcMain.handle('reports:categoryStats', () => {
     return db.prepare(`
-      SELECT 
-        p.category,
-        SUM(si.quantity * si.unit_price) as revenue,
-        COUNT(DISTINCT p.id) as product_count
-      FROM sale_items si
-      JOIN products p ON si.product_id = p.id
-      GROUP BY p.category
+      SELECT category, SUM(revenue) as revenue, COUNT(DISTINCT product_id) as product_count
+      FROM (
+        SELECT p.category, p.id as product_id, si.quantity * si.unit_price as revenue
+        FROM sale_items si
+        JOIN products p ON si.product_id = p.id
+        UNION ALL
+        SELECT 'Service', 0, amount FROM cyber_jobs WHERE status = 'done'
+      )
+      GROUP BY category
+      ORDER BY revenue DESC
     `).all();
   });
 
@@ -681,13 +743,15 @@ function registerIpcHandlers() {
 
   ipcMain.handle('reports:monthlySummary', () => {
     return db.prepare(`
-      SELECT 
-        (SELECT SUM(total_amount) FROM sales WHERE strftime('%m', created_at) = strftime('%m', 'now')) as revenue,
-        (SELECT SUM(amount) FROM expenses WHERE strftime('%m', created_at) = strftime('%m', 'now')) as expenses,
-        (SELECT SUM(si.quantity * (si.unit_price - si.unit_buying_price)) 
-         FROM sale_items si 
-         JOIN sales s ON si.sale_id = s.id 
-         WHERE strftime('%m', s.created_at) = strftime('%m', 'now')) as gross_profit
+      SELECT
+        (SELECT SUM(amount) FROM (${INCOME_SQL}) WHERE ${thisMonth('at')}) as revenue,
+        (SELECT SUM(amount) FROM expenses WHERE ${thisMonth('created_at')}) as expenses,
+        COALESCE((SELECT SUM(si.quantity * (si.unit_price - si.unit_buying_price))
+         FROM sale_items si
+         JOIN sales s ON si.sale_id = s.id
+         WHERE ${thisMonth('s.created_at')}), 0)
+        + COALESCE((SELECT SUM(amount) FROM cyber_jobs
+         WHERE status = 'done' AND ${thisMonth('COALESCE(completed_at, created_at)')}), 0) as gross_profit
     `).get();
   });
 }
@@ -731,6 +795,9 @@ app.whenReady().then(() => {
 });
 
 app.on('window-all-closed', () => {
-  if (db) db.close();
   if (process.platform !== 'darwin') app.quit();
+});
+
+app.on('will-quit', () => {
+  if (db) db.close();
 });

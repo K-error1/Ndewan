@@ -71,6 +71,8 @@ export function SettingsManager() {
         toast('✅ User account created', 'success');
         setNewUser({ username: '', full_name: '', role: 'cashier', password: '' });
         await loadData();
+      } else {
+        toast(result.error || 'Failed to create user', 'error');
       }
     } catch (err: any) {
       toast(err.message || 'Failed to create user', 'error');
@@ -80,7 +82,8 @@ export function SettingsManager() {
   const handleDeleteUser = async (id: number) => {
     if (!confirm('Are you sure you want to delete this user?')) return;
     try {
-      await db.users.delete(id);
+      const result = await db.users.delete(id);
+      if (!result.success) throw new Error(result.error);
       toast('User deleted', 'warning');
       await loadData();
     } catch (err) {
