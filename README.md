@@ -267,6 +267,7 @@ This setting avoids Windows symlink permission failures when electron-builder tr
 - 📊 Dashboard
 - 📈 Reports
 - 📦 Catalog
+- 💳 Point of sale
 - ⚠️ Low-stock alerts
 - 💰 Expenses
 - 📋 Audit log
@@ -275,6 +276,7 @@ This setting avoids Windows symlink permission failures when electron-builder tr
 ### Cashier Access
 - 📊 Dashboard
 - 📦 Catalog
+- 💳 Point of sale
 - 🛠️ Service desk
 - ⚠️ Low-stock alerts
 

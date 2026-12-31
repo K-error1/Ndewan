@@ -67,6 +67,7 @@ export function ReportsDashboard() {
 
   if (loading) return <div className="flex justify-center py-20 animate-pulse text-indigo-400"><TrendingUp size={40} /></div>;
 
+  const categoryTotal = categoryData.reduce((sum, c) => sum + c.revenue, 0);
   const netProfit = (summary?.gross_profit || 0) - (summary?.expenses || 0);
 
   return (
@@ -197,7 +198,7 @@ export function ReportsDashboard() {
                   <span className="text-xs text-slate-400 font-medium">{cat.category}</span>
                 </div>
                 <span className="text-xs text-white font-bold tabular-nums">
-                  {((cat.revenue / (summary?.revenue || 1)) * 100).toFixed(0)}%
+                  {((cat.revenue / (categoryTotal || 1)) * 100).toFixed(0)}%
                 </span>
               </div>
             ))}

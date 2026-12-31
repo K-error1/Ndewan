@@ -9,6 +9,10 @@ export interface ReceiptData {
   footer: string;
 }
 
+// Names and settings are user-entered text, so escape them before building HTML
+const esc = (s: string) =>
+  String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+
 export function printReceipt(data: ReceiptData) {
   const printWindow = window.open('', '_blank', 'width=300,height=600');
   if (!printWindow) return;
@@ -39,10 +43,10 @@ export function printReceipt(data: ReceiptData) {
       </head>
       <body>
         <div class="center">
-          <div class="bold" style="font-size: 16px;">${data.shopName}</div>
-          <div>${data.address}</div>
-          <div>Tel: ${data.phone}</div>
-          <div class="bold">TILL: ${data.till}</div>
+          <div class="bold" style="font-size: 16px;">${esc(data.shopName)}</div>
+          <div>${esc(data.address)}</div>
+          <div>Tel: ${esc(data.phone)}</div>
+          <div class="bold">TILL: ${esc(data.till)}</div>
         </div>
         
         <div class="divider"></div>
@@ -51,7 +55,7 @@ export function printReceipt(data: ReceiptData) {
           <span>Date: ${new Date().toLocaleDateString('en-GB')}</span>
           <span>Time: ${new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}</span>
         </div>
-        <div>Cashier: ${data.cashier}</div>
+        <div>Cashier: ${esc(data.cashier)}</div>
         
         <div class="divider"></div>
         
@@ -66,7 +70,7 @@ export function printReceipt(data: ReceiptData) {
           <tbody>
             ${data.items.map(item => `
               <tr class="flex">
-                <td style="flex: 2;">${item.name}</td>
+                <td style="flex: 2;">${esc(item.name)}</td>
                 <td style="flex: 1; text-align: center;">${item.qty}</td>
                 <td style="flex: 1; text-align: right;">${(item.qty * item.price).toLocaleString()}</td>
               </tr>
@@ -84,7 +88,7 @@ export function printReceipt(data: ReceiptData) {
         <div class="divider"></div>
         
         <div class="center footer">
-          ${data.footer}
+          ${esc(data.footer)}
           <br>
           Software by Ndewan Systems
         </div>

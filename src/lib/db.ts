@@ -179,6 +179,30 @@ function loadStore(): LocalStore {
   };
 }
 
+/** Calendar day (YYYY-MM-DD) of a timestamp in the user's own timezone. */
+function localDay(at: string | Date = new Date()): string {
+  const d = new Date(at);
+  return [d.getFullYear(), d.getMonth() + 1, d.getDate()].map(n => String(n).padStart(2, '0')).join('-');
+}
+
+/** Everything that counts as income: sales plus completed queue jobs. */
+function income(s: LocalStore): { at: string; amount: number }[] {
+  return [
+    ...s.sales.map(x => ({ at: x.created_at, amount: x.total_amount })),
+    ...s.cyberJobs
+      .filter(j => j.status === 'done')
+      .map(j => ({ at: j.completed_at ?? j.created_at, amount: j.amount })),
+  ];
+}
+
+/** Mirrors the UNIQUE indexes of the SQLite schema (blank codes are allowed). */
+function duplicateCode(s: LocalStore, data: ProductInput, ownId?: number): string | null {
+  const others = s.products.filter(p => p.id !== ownId);
+  if (data.sku && others.some(p => p.sku === data.sku)) return 'Another product already uses this SKU';
+  if (data.barcode && others.some(p => p.barcode === data.barcode)) return 'Another product already uses this barcode';
+  return null;
+}
+
 function saveStore(s: LocalStore) {
   try { localStorage.setItem(STORAGE_KEY, JSON.stringify(s)); } catch {}
 }
@@ -235,6 +259,8 @@ const browserDB = {
     },
     async create(data: ProductInput): Promise<{ success: boolean; id?: number; error?: string }> {
       const s = loadStore();
+      const duplicate = duplicateCode(s, data);
+      if (duplicate) return { success: false, error: duplicate };
       const id = s.nextId++;
       const now = new Date().toISOString();
       s.products.push({ ...data, id, created_at: now, updated_at: now });
@@ -246,6 +272,8 @@ const browserDB = {
       const s = loadStore();
       const idx = s.products.findIndex(p => p.id === data.id);
       if (idx === -1) return { success: false, error: 'Product not found' };
+      const duplicate = duplicateCode(s, data, data.id);
+      if (duplicate) return { success: false, error: duplicate };
       const existing = s.products[idx];
       if (existing.price !== data.price) {
         s.priceHistory.unshift({
@@ -265,6 +293,9 @@ const browserDB = {
     },
     async delete(id: number): Promise<{ success: boolean; error?: string }> {
       const s = loadStore();
+      if (s.saleItems.some(i => i.product_id === id)) {
+        return { success: false, error: 'This product has recorded sales, so it cannot be deleted. Set its quantity to 0 instead.' };
+      }
       const product = s.products.find(p => p.id === id);
       s.products = s.products.filter(p => p.id !== id);
       addLog(s, 'DELETE', `Deleted product: ${product?.name ?? id}`);
@@ -295,6 +326,12 @@ const browserDB = {
   sales: {
     async create(data: { sale: Omit<Sale, 'id' | 'created_at'>; items: SaleItem[] }): Promise<{ success: boolean; id?: number; error?: string }> {
       const s = loadStore();
+      for (const item of data.items) {
+        const p = s.products.find(x => x.id === item.product_id);
+        if (p && p.quantity < item.quantity) {
+          return { success: false, error: `Not enough stock for ${p.name}: ${p.quantity} left` };
+        }
+      }
       const id = s.nextSaleId++;
       const now = new Date().toISOString();
       const newSale = { ...data.sale, id, created_at: now };
@@ -353,9 +390,8 @@ const browserDB = {
     },
     async getDailyRevenue(): Promise<{ total: number }> {
       const s = loadStore();
-      const today = new Date().toISOString().slice(0, 10);
       const total = s.cyberJobs
-        .filter(j => j.status === 'done' && j.created_at.startsWith(today))
+        .filter(j => j.status === 'done' && localDay(j.completed_at ?? j.created_at) === localDay())
         .reduce((a, b) => a + b.amount, 0);
       return { total };
     },
@@ -377,9 +413,13 @@ const browserDB = {
       }
       return { success: false, error: 'Invalid username or password' };
     },
-    async create(data: UserInput): Promise<{ success: boolean }> {
+    async create(data: UserInput): Promise<{ success: boolean; error?: string }> {
       const s = loadStore();
-      s.users.push({ ...data, id: s.nextId++, created_at: new Date().toISOString() });
+      const username = data.username.trim().toLowerCase(); // the login screen lowercases too
+      if (s.users.some(u => u.username.toLowerCase() === username)) {
+        return { success: false, error: 'That username is already taken' };
+      }
+      s.users.push({ ...data, username, id: s.nextId++, created_at: new Date().toISOString() });
       saveStore(s);
       return { success: true };
     },
@@ -409,10 +449,10 @@ const browserDB = {
       const last30 = new Array(30).fill(0).map((_, i) => {
         const d = new Date();
         d.setDate(d.getDate() - (29 - i));
-        const ds = d.toISOString().slice(0, 10);
-        const amount = s.sales
-          .filter(sale => sale.created_at.startsWith(ds))
-          .reduce((a, b) => a + b.total_amount, 0);
+        const ds = localDay(d);
+        const amount = income(s)
+          .filter(x => localDay(x.at) === ds)
+          .reduce((a, b) => a + b.amount, 0);
         return { date: ds, amount };
       });
       return last30;
@@ -425,10 +465,13 @@ const browserDB = {
         cats[p.category].count++;
       });
       s.saleItems.forEach(item => {
-        const p = s.products.find(p => p.id === item.product_id);
-        if (p) {
-          cats[p.category].revenue += item.quantity * item.unit_price;
-        }
+        const category = s.products.find(p => p.id === item.product_id)?.category ?? 'Service';
+        cats[category] ??= { revenue: 0, count: 0 };
+        cats[category].revenue += item.quantity * item.unit_price;
+      });
+      s.cyberJobs.filter(j => j.status === 'done').forEach(j => {
+        cats.Service ??= { revenue: 0, count: 0 };
+        cats.Service.revenue += j.amount;
       });
       return Object.entries(cats).map(([category, data]) => ({ 
         category, 
@@ -446,7 +489,7 @@ const browserDB = {
       });
       return Object.entries(sales)
         .map(([id, data]) => ({ 
-          name: s.products.find(p => p.id === Number(id))?.name || 'Unknown', 
+          name: s.products.find(p => p.id === Number(id))?.name || 'Service Item', 
           units_sold: data.units, 
           total_revenue: data.revenue 
         }))
@@ -455,17 +498,20 @@ const browserDB = {
     },
     async monthlySummary(): Promise<{ revenue: number; expenses: number; gross_profit: number }> {
       const s = loadStore();
-      const thisMonth = new Date().toISOString().slice(0, 7);
-      const revenue = s.sales
-        .filter(sale => sale.created_at.startsWith(thisMonth))
-        .reduce((a, b) => a + b.total_amount, 0);
-      const expenses = s.expenses
-        .filter(exp => exp.created_at.startsWith(thisMonth))
+      const isThisMonth = (at: string) => localDay(at).slice(0, 7) === localDay().slice(0, 7);
+      const revenue = income(s)
+        .filter(x => isThisMonth(x.at))
         .reduce((a, b) => a + b.amount, 0);
-      const gross_profit = s.saleItems
+      const expenses = s.expenses
+        .filter(exp => isThisMonth(exp.created_at))
+        .reduce((a, b) => a + b.amount, 0);
+      const jobProfit = s.cyberJobs
+        .filter(j => j.status === 'done' && isThisMonth(j.completed_at ?? j.created_at))
+        .reduce((a, b) => a + b.amount, 0);
+      const gross_profit = jobProfit + s.saleItems
         .filter(item => {
           const sale = s.sales.find(sl => sl.id === item.sale_id);
-          return sale?.created_at.startsWith(thisMonth);
+          return !!sale && isThisMonth(sale.created_at);
         })
         .reduce((a, b) => a + b.quantity * (b.unit_price - b.unit_buying_price), 0);
       return { revenue, expenses, gross_profit };

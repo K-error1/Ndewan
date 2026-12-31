@@ -26,7 +26,11 @@ interface CartItem extends Product {
   cartQty: number;
 }
 
-export function POS() {
+interface POSProps {
+  cashier: string;
+}
+
+export function POS({ cashier }: POSProps) {
   const { toast } = useToast();
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<Product[]>([]);
@@ -40,6 +44,7 @@ export function POS() {
   const [settings, setSettings] = useState<Record<string, string>>({});
   
   const searchRef = useRef<HTMLInputElement>(null);
+  const searchSeq = useRef(0); // lets us drop search results that arrive out of order
 
   useEffect(() => {
     db.settings.getAll().then(setSettings);
@@ -47,6 +52,7 @@ export function POS() {
   }, []);
 
   const handleSearch = async (val: string) => {
+    const seq = ++searchSeq.current;
     setQuery(val);
     if (val.length < 1) {
       setResults([]);
@@ -54,7 +60,24 @@ export function POS() {
     }
     try {
       const res = await db.products.search(val);
-      setResults(res.slice(0, 5));
+      if (seq === searchSeq.current) setResults(res.slice(0, 5));
+    } catch (err) {
+      console.error(err);
+    }
+  };
+
+  // Look the text up afresh: a scanner sends Enter before the live results catch up,
+  // so results[0] may belong to a partial barcode.
+  const handleEnter = async () => {
+    const val = query.trim();
+    if (!val) return;
+    const seq = ++searchSeq.current;
+    try {
+      const product: Product | undefined =
+        (await db.products.getByBarcode(val)) ?? (await db.products.search(val))[0];
+      if (seq !== searchSeq.current) return;
+      if (product) addToCart(product);
+      else toast(`No product matches "${val}"`, 'error');
     } catch (err) {
       console.error(err);
     }
@@ -131,31 +154,28 @@ export function POS() {
 
       const res = await db.sales.create({ sale: saleData, items: saleItems });
       
-      if (res.success) {
-        const receiptNo = `RCP-${new Date().toISOString().slice(0,10).replace(/-/g,'')}-${res.id}`;
-        
-        toast(`✅ Sale #${res.id} completed successfully`, 'success');
-        
-        // Print Receipt
-        printReceipt({
-          shopName: settings.shop_name || 'Ndewan Enterprises',
-          address: settings.shop_address || 'Nairobi',
-          phone: settings.shop_phone || '',
-          till: settings.mpesa_till || '',
-          items: cart.map(item => ({ name: item.name, qty: item.cartQty, price: item.price })),
-          total: subtotal,
-          cashier: 'Admin', // Ideally from context
-          footer: settings.receipt_footer || 'Thank you for your business!'
-        });
+      if (!res.success) throw new Error(res.error || 'Checkout failed');
+      toast(`✅ Sale #${res.id} completed successfully`, 'success');
+      
+      // Print Receipt
+      printReceipt({
+        shopName: settings.shop_name || 'Ndewan Enterprises',
+        address: settings.shop_address || 'Nairobi',
+        phone: settings.shop_phone || '',
+        till: settings.mpesa_till || '',
+        items: cart.map(item => ({ name: item.name, qty: item.cartQty, price: item.price })),
+        total: subtotal,
+        cashier,
+        footer: settings.receipt_footer || 'Thank you for your business!'
+      });
 
-        // Reset
-        setCart([]);
-        setShowCheckout(false);
-        setMpesaCode('');
-        setCustomerName('');
-        setNotes('');
-        setPaymentMethod('Cash');
-      }
+      // Reset
+      setCart([]);
+      setShowCheckout(false);
+      setMpesaCode('');
+      setCustomerName('');
+      setNotes('');
+      setPaymentMethod('Cash');
     } catch (err: any) {
       toast(err.message || 'Checkout failed', 'error');
     } finally {
@@ -179,9 +199,7 @@ export function POS() {
               value={query}
               onChange={(e) => handleSearch(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && results.length > 0) {
-                  addToCart(results[0]);
-                }
+                if (e.key === 'Enter') handleEnter();
               }}
             />
           </div>

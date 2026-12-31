@@ -58,6 +58,8 @@ export function ExpenseManager() {
         setIsAdding(false);
         setForm({ category: 'Supplies', amount: 0, description: '', paid_to: '' });
         await loadExpenses();
+      } else {
+        toast(result.error || 'Failed to log expense', 'error');
       }
     } catch (err) {
       toast('Failed to log expense', 'error');
@@ -165,7 +167,7 @@ export function ExpenseManager() {
                       {new Date(exp.created_at).toLocaleDateString('en-GB', { day: '2-digit', month: '2-digit', year: 'numeric' })}
                     </td>
                     <td className="px-6 py-4">
-                      <Badge variant="indigo" className="rounded-md uppercase text-[9px] font-bold">{exp.category}</Badge>
+                      <Badge variant="purple" className="rounded-md uppercase text-[9px] font-bold">{exp.category}</Badge>
                     </td>
                     <td className="px-6 py-4 text-white font-bold">{exp.paid_to || '—'}</td>
                     <td className="px-6 py-4 font-black text-red-400 tabular-nums">KSH {exp.amount.toLocaleString('en-KE')}</td>

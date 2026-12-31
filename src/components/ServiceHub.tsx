@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import {
   Printer,
   Copy,
@@ -26,7 +26,7 @@ import { CyberJobsQueue } from './CyberJobsQueue';
 import { Modal } from '@/components/ui/Modal';
 import { Input } from '@/components/ui/Input';
 import { Button } from '@/components/ui/Button';
-import { printReceipt, ReceiptData } from '@/utils/printing';
+import { printReceipt } from '@/utils/printing';
 
 interface ServiceItem {
   id: string;
@@ -38,7 +38,8 @@ interface ServiceItem {
 }
 
 interface ServiceHubProps {
-  onGoToCatalog?: () => void;
+  onGoToPOS?: () => void;
+  cashier: string;
 }
 
 const SERVICES: ServiceItem[] = [
@@ -74,14 +75,14 @@ const CATEGORY_STYLES: Record<string, { card: string; icon: string }> = {
   photos:   { card: 'border-emerald-500/20 hover:border-emerald-500/40', icon: 'bg-emerald-500/10 border-emerald-500/20 text-emerald-400' },
 };
 
-export function ServiceHub({ onGoToCatalog }: ServiceHubProps) {
+export function ServiceHub({ onGoToPOS, cashier }: ServiceHubProps) {
   const { toast } = useToast();
   const [selectedCategory, setSelectedCategory] = useState<string>('printing');
   const [settings, setSettings] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    db.settings.getAll().then(s => {
+    db.settings.getAll().then((s: Record<string, string>) => {
       setSettings(s);
       setLoading(false);
     });
@@ -115,78 +116,99 @@ export function ServiceHub({ onGoToCatalog }: ServiceHubProps) {
     }));
   };
 
+  // Saving takes only milliseconds, so disabling the button is not enough to stop a
+  // double-click from charging twice. Hold the lock briefly after each attempt.
+  const busy = useRef(false);
+  const lock = (id: string) => {
+    if (busy.current) return false;
+    busy.current = true;
+    setLoadingId(id);
+    return true;
+  };
+  const unlock = () => setTimeout(() => {
+    busy.current = false;
+    setLoadingId(null);
+  }, 500);
+
+  // Record a completed service sale and print its receipt. Throws if it was not saved.
+  const recordSale = async (label: string, qty: number, price: number) => {
+    const total = price * qty;
+    const res = await db.sales.create({
+      sale: {
+        total_amount: total,
+        payment_method: paymentMethod,
+        mpesa_code: paymentMethod === 'M-Pesa' ? mpesaCode.toUpperCase() : undefined,
+        notes: label
+      },
+      items: [{ product_id: 0, quantity: qty, unit_price: price, unit_buying_price: 0 }]
+    });
+    if (!res.success) throw new Error(res.error || 'Failed to log sale in database');
+
+    setSessionRevenue(prev => prev + total);
+    toast(`✅ ${label} logged — KSH ${total.toLocaleString('en-KE')}`, 'success');
+    if (paymentMethod === 'M-Pesa') setMpesaCode('');
+    printReceipt({
+      shopName: settings.shop_name || 'Ndewan Enterprises',
+      address: settings.shop_address || 'Nairobi',
+      phone: settings.shop_phone || '',
+      till: settings.mpesa_till || '',
+      items: [{ name: label, qty, price }],
+      total,
+      cashier,
+      footer: settings.receipt_footer || 'Thank you!'
+    });
+  };
+
+  const openJobModal = (service: ServiceItem) => {
+    setCustomerName(''); // never carry a name over from a cancelled job
+    setJobModal(service);
+  };
+
   const handleLogService = async (service: ServiceItem, asJob: boolean = false) => {
     const qty = quantities[service.id] ?? 1;
     const total = service.defaultPrice * qty;
-    
-    if (asJob && !customerName.trim() && service.category === 'cyber') {
-      setJobModal(service);
-      return;
-    }
 
-    console.log('Logging service:', service.label, 'Qty:', qty, 'Total:', total);
-    setLoadingId(service.id);
+    if (!lock(service.id)) return;
     try {
       if (asJob) {
-        await db.cyberJobs.create({
-          customer_name: customerName || 'Walk-in',
+        const customer = customerName.trim() || 'Walk-in';
+        const res = await db.cyberJobs.create({
+          customer_name: customer,
           service_type: service.label,
           amount: total,
           status: 'pending'
         });
-        toast(`⏳ Job started: ${service.label} for ${customerName || 'Walk-in'}`, 'success');
+        if (!res.success) throw new Error(res.error || 'Failed to queue job');
+        toast(`⏳ Job started: ${service.label} for ${customer}`, 'success');
         setCustomerName('');
         setJobModal(null);
         setRefreshTrigger(prev => prev + 1);
       } else {
         // Direct sale (done immediately)
-        const res = await db.sales.create({
-          sale: { 
-            total_amount: total, 
-            payment_method: paymentMethod, 
-            mpesa_code: paymentMethod === 'M-Pesa' ? mpesaCode.toUpperCase() : undefined,
-            notes: service.label 
-          },
-          items: [{ product_id: 0, quantity: qty, unit_price: service.defaultPrice, unit_buying_price: 0 }] 
-        });
-
-        if (res.success) {
-          setSessionRevenue(prev => prev + total);
-          toast(`✅ ${service.label} logged — KSH ${total.toLocaleString('en-KE')}`, 'success');
-          
-          const receipt: any = {
-            shopName: settings.shop_name || 'Ndewan Enterprises',
-            address: settings.shop_address || 'Nairobi',
-            phone: settings.shop_phone || '',
-            till: settings.mpesa_till || '',
-            items: [{ name: service.label, qty, price: service.defaultPrice }],
-            total,
-            cashier: 'Staff',
-            footer: settings.receipt_footer || 'Thank you!'
-          };
-          window.alert(`Logged: ${service.label} - KSH ${total}`);
-          // printReceipt(receipt);
-          if (paymentMethod === 'M-Pesa') setMpesaCode('');
-        } else {
-          throw new Error(res.error || 'Failed to log sale in database');
-        }
+        await recordSale(service.label, qty, service.defaultPrice);
       }
       setQuantities(prev => ({ ...prev, [service.id]: 1 }));
     } catch (err: any) {
       toast(err.message || 'Failed to log service', 'error');
     } finally {
-      setLoadingId(null);
+      unlock();
     }
   };
 
-  const handleCustomCharge = () => {
+  const handleCustomCharge = async () => {
     const amount = Number(customAmount);
     if (!amount || amount <= 0) { toast('Enter a valid amount', 'error'); return; }
     const desc = customDesc.trim() || 'Miscellaneous service';
-    setSessionRevenue(prev => prev + amount);
-    toast(`✅ ${desc} — KSH ${amount.toLocaleString('en-KE')}`, 'success');
-    setCustomAmount('');
-    setCustomDesc('');
+    if (!lock('custom')) return;
+    try {
+      await recordSale(desc, 1, amount);
+      setCustomAmount('');
+      setCustomDesc('');
+    } catch (err: any) {
+      toast(err.message || 'Failed to log charge', 'error');
+    } finally {
+      unlock();
+    }
   };
 
   return (
@@ -330,6 +352,7 @@ export function ServiceHub({ onGoToCatalog }: ServiceHubProps) {
               <div className="flex flex-col gap-2">
                 <button
                   onClick={() => handleLogService(service, false)}
+                  disabled={isAnyLoading}
                   className={cn(
                     'w-full flex items-center justify-between rounded-xl px-4 py-3 font-bold text-sm transition-all active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed',
                     'bg-emerald-600 hover:bg-emerald-500 text-white shadow-lg shadow-emerald-900/20'
@@ -343,7 +366,8 @@ export function ServiceHub({ onGoToCatalog }: ServiceHubProps) {
                 
                 {service.category === 'cyber' && (
                   <button
-                    onClick={() => handleLogService(service, true)}
+                    onClick={() => openJobModal(service)}
+                    disabled={isAnyLoading}
                     className="w-full flex items-center justify-center gap-2 rounded-xl border border-purple-500/30 hover:border-purple-500/60 bg-purple-500/5 text-purple-400 py-2.5 font-bold text-xs uppercase tracking-widest transition-all active:scale-95"
                   >
                     <Clock size={12} />
@@ -373,12 +397,12 @@ export function ServiceHub({ onGoToCatalog }: ServiceHubProps) {
             <p className="font-bold text-white text-sm">Inventory Sale</p>
             <p className="text-slate-500 text-xs mt-0.5">Sell stationery, books & supplies</p>
           </div>
-          {onGoToCatalog && (
+          {onGoToPOS && (
             <button
-              onClick={onGoToCatalog}
+              onClick={onGoToPOS}
               className="flex items-center gap-1 text-indigo-400 hover:text-indigo-300 font-bold text-xs uppercase tracking-wider shrink-0 transition-colors"
             >
-              Catalog <ChevronRight size={14} />
+              Sell <ChevronRight size={14} />
             </button>
           )}
         </div>
@@ -416,6 +440,7 @@ export function ServiceHub({ onGoToCatalog }: ServiceHubProps) {
             </div>
             <button
               onClick={handleCustomCharge}
+              disabled={loadingId !== null}
               className="bg-emerald-600 hover:bg-emerald-500 active:scale-95 text-white font-bold px-4 rounded-xl shadow-lg transition-all text-xs uppercase tracking-wider"
             >
               Log
@@ -434,7 +459,7 @@ export function ServiceHub({ onGoToCatalog }: ServiceHubProps) {
         <div className="space-y-4">
           <p className="text-xs text-slate-400 font-medium leading-relaxed">
             Starting a new job for <span className="text-white font-bold">{jobModal?.label}</span>. 
-            Enter the customer's name to track this request in the queue.
+            Enter the customer's name to track this request in the queue, or leave it blank for a walk-in.
           </p>
           <Input
             label="Customer Name"
@@ -445,7 +470,7 @@ export function ServiceHub({ onGoToCatalog }: ServiceHubProps) {
           />
           <div className="flex gap-2 pt-2">
             <Button variant="ghost" fullWidth onClick={() => setJobModal(null)}>Cancel</Button>
-            <Button variant="primary" fullWidth onClick={() => jobModal && handleLogService(jobModal, true)}>Start Job</Button>
+            <Button variant="primary" fullWidth loading={loadingId !== null} onClick={() => jobModal && handleLogService(jobModal, true)}>Start Job</Button>
           </div>
         </div>
       </Modal>
